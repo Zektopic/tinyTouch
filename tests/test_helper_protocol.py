@@ -1,6 +1,7 @@
 import importlib.util
 import ctypes
 import hashlib
+import json
 import tempfile
 import threading
 import unittest
@@ -13,6 +14,11 @@ spec = importlib.util.spec_from_file_location(
 )
 helper = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helper)
+
+
+def setUpModule():
+    # Password delivery must never switch the input source of the Mac running tests.
+    unittest.enterModuleContext(mock.patch.object(helper, "INPUT_SOURCE_GUARD"))
 
 
 class SerialFramingTests(unittest.TestCase):
@@ -205,7 +211,121 @@ class KeyboardMapCacheTests(unittest.TestCase):
         foundation.CFRelease.assert_called_once_with(123)
 
 
+class InputSourceSwitchTests(unittest.TestCase):
+    NON_LATIN, LATIN = 1, 2
+
+    def guard(self, current, ascii_capable):
+        hitoolbox, foundation = mock.Mock(), mock.Mock()
+        self.current = current
+        self.enterContext(mock.patch.object(helper, "_selected_input_source", side_effect=lambda: self.current))
+        hitoolbox.TISCopyCurrentASCIICapableKeyboardLayoutInputSource.return_value = self.LATIN
+        hitoolbox.TISGetInputSourceProperty.return_value = 99
+        foundation.CFBooleanGetValue.side_effect = lambda _: (
+            self.current != self.NON_LATIN if ascii_capable is None else ascii_capable
+        )
+        foundation.CFEqual.side_effect = lambda a, b: a == b
+
+        def select(source):
+            self.current = source
+            return 0
+
+        hitoolbox.TISSelectInputSource.side_effect = select
+        self.enterContext(mock.patch.object(helper, "_keyboard_layout_libraries", return_value=(hitoolbox, foundation, None)))
+        self.enterContext(mock.patch.object(helper, "_tis_property", return_value=None))
+        self.enterContext(mock.patch.object(helper, "INPUT_SOURCE_SETTLE_SECONDS", 0))
+        self.hitoolbox = hitoolbox
+        guard = helper.InputSourceGuard()
+        self.addCleanup(guard._release)
+        return guard
+
+    @staticmethod
+    def fire(timer):
+        timer.cancel()
+        timer.function(*timer.args)
+
+    def test_latin_source_is_left_alone(self):
+        guard = self.guard(self.LATIN, ascii_capable=True)
+        guard.hold(10)
+        self.hitoolbox.TISSelectInputSource.assert_not_called()
+        self.assertIsNone(guard._timer)
+
+    def test_non_latin_source_is_switched_for_typing_and_restored(self):
+        guard = self.guard(self.NON_LATIN, ascii_capable=False)
+        guard.hold(10)
+        self.assertEqual(self.current, self.LATIN)
+        self.fire(guard._timer)
+        self.assertEqual(self.current, self.NON_LATIN)
+        self.assertIsNone(guard._timer)
+
+    def test_source_chosen_during_typing_is_kept(self):
+        guard = self.guard(self.NON_LATIN, ascii_capable=False)
+        guard.hold(10)
+        self.current = 3
+        self.fire(guard._timer)
+        self.assertEqual(self.current, 3)
+
+    def test_second_touch_extends_the_hold_instead_of_restoring_midway(self):
+        guard = self.guard(self.NON_LATIN, ascii_capable=None)
+        guard.hold(10)
+        first = guard._timer
+        guard.hold(20)
+        self.hitoolbox.TISSelectInputSource.assert_called_once_with(self.LATIN)
+        self.assertIsNot(guard._timer, first)
+        self.assertGreater(guard._timer.interval, 19)
+        self.fire(first)
+        self.assertEqual(self.current, self.LATIN)
+        self.fire(guard._timer)
+        self.assertEqual(self.current, self.NON_LATIN)
+
+    def test_touch_after_the_person_switched_back_starts_a_new_hold(self):
+        guard = self.guard(self.NON_LATIN, ascii_capable=None)
+        guard.hold(10)
+        first = guard._timer
+        self.current = self.NON_LATIN
+        guard.hold(10)
+        self.assertEqual(self.current, self.LATIN)
+        self.fire(first)
+        self.assertEqual(self.current, self.LATIN)
+        self.fire(guard._timer)
+        self.assertEqual(self.current, self.NON_LATIN)
+
+    def test_wait_returns_after_the_restore(self):
+        guard = self.guard(self.NON_LATIN, ascii_capable=False)
+        guard.hold(0.01)
+        guard.wait()
+        self.assertEqual(self.current, self.NON_LATIN)
+
+    def test_failed_switch_raises_and_keeps_nothing_pending(self):
+        guard = self.guard(self.NON_LATIN, ascii_capable=False)
+        self.hitoolbox.TISSelectInputSource.side_effect = None
+        self.hitoolbox.TISSelectInputSource.return_value = -50
+        with self.assertRaises(OSError):
+            guard.hold(10)
+        self.assertIsNone(guard._timer)
+        self.assertIsNone(guard._latin)
+
+
+class TypingTimeTests(unittest.TestCase):
+    def test_typing_time_follows_password_length_and_device_delay(self):
+        nonce, iv, ciphertext, mac = "12" * 16, "00" * 16, "ab" * 20, "cd" * 32
+        reply = f"PW {nonce} {iv} {ciphertext} {mac}"
+        # 20 characters plus Enter, two reports each.
+        self.assertAlmostEqual(helper.typing_seconds(reply, 1), 0.042)
+        self.assertAlmostEqual(helper.typing_seconds(reply, 7), 0.294)
+        reply_v2 = f"PW2 {'ef' * 8} {nonce} {iv} {ciphertext} {mac}"
+        self.assertAlmostEqual(helper.typing_seconds(reply_v2, 1), 0.042)
+
+    def test_unknown_typing_delay_assumes_the_slowest(self):
+        self.assertEqual(helper.status_typing_delay_ms({"typing_delay_ms": "7"}), 7)
+        for status in ({}, {"typing_delay_ms": "0"}, {"typing_delay_ms": "101"}, {"typing_delay_ms": "x"}):
+            with self.subTest(status=status):
+                self.assertEqual(helper.status_typing_delay_ms(status), helper.MAX_TYPING_DELAY_MS)
+
+
 class SerialDeliveryTests(unittest.TestCase):
+    def setUp(self):
+        self.guard = self.enterContext(mock.patch.object(helper, "INPUT_SOURCE_GUARD"))
+
     def test_fragmented_authenticated_requests_reach_the_wire_and_secrets_are_wiped(self):
         for version in (1, 2):
             with self.subTest(version=version):
@@ -279,6 +399,13 @@ class SerialDeliveryTests(unittest.TestCase):
                 remember.assert_called_once_with({"seen_nonces": []}, nonce, device_id)
                 self.assertFalse(any(secret))
                 self.assertFalse(any(key))
+                # "abAa1" plus Enter at the slowest delay, since this STATUS omits it.
+                (seconds,), _ = self.guard.hold.call_args
+                self.assertAlmostEqual(
+                    seconds, 6 * 2 * 0.1 + helper.INPUT_SOURCE_RESTORE_MARGIN_SECONDS
+                )
+                self.guard.wait.assert_called_once_with()
+                self.guard.reset_mock()
 
 
 class WorkerStateMachineTests(unittest.TestCase):
@@ -288,8 +415,8 @@ class WorkerStateMachineTests(unittest.TestCase):
         workers = []
         original_worker = helper.Worker
 
-        def worker_factory(endpoint):
-            worker = original_worker(endpoint)
+        def worker_factory(endpoint, **kwargs):
+            worker = original_worker(endpoint, **kwargs)
             workers.append(worker)
             return worker
 
@@ -304,7 +431,7 @@ class WorkerStateMachineTests(unittest.TestCase):
             mock.patch.object(helper.LeaseObserver, "active", return_value=None),
             mock.patch.object(helper, "device_endpoints",
                               side_effect=[[endpoint], OSError("discovery failed")]),
-            mock.patch.object(helper.time, "sleep"),
+            mock.patch.object(helper, "manager_wakeups", return_value=(mock.Mock(), object())),
             mock.patch.object(helper, "diagnostic"),
         ):
             with self.assertRaises(OSError):
@@ -675,3 +802,131 @@ class HelperProtocolTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AppPasswordTests(unittest.TestCase):
+    key = bytes(range(32))
+    passwords = {0: b"mac login", 5: b"finger two"}
+    app_passwords = {
+        ("com.1password.1password", 2): b"personal vault",
+        ("com.1password.1password", 3): b"work vault",
+        ("com.example.any", 0): b"any finger",
+    }
+
+    def reply_for(self, slot, frontmost):
+        nonce = f"{slot:02x}" * 16
+        event_mac = helper.mac_hex(self.key, f"EV|{nonce}|1|{slot}|42")
+        lookups = []
+        response = helper.handle_event(
+            f"EV {nonce} 1 {slot} 42 {event_mac}", self.passwords, self.key,
+            {"seen_nonces": []}, persist_state=False,
+            app_passwords=self.app_passwords,
+            frontmost_app_lookup=lambda: lookups.append(1) or frontmost,
+        )
+        return HelperProtocolTests.decrypt_response(self.key, nonce, response), lookups
+
+    def test_finger_selects_account_inside_the_app(self):
+        # Slots 5-8 are finger 2 and slots 9-12 are finger 3.
+        self.assertEqual(self.reply_for(5, "com.1password.1password")[0], b"personal vault")
+        self.assertEqual(self.reply_for(12, "com.1password.1password")[0], b"work vault")
+
+    def test_app_without_finger_password_falls_back_to_finger_then_default(self):
+        self.assertEqual(self.reply_for(1, "com.1password.1password")[0], b"mac login")
+
+    def test_any_finger_app_password(self):
+        self.assertEqual(self.reply_for(1, "com.example.any")[0], b"any finger")
+
+    def test_other_app_or_locked_screen_gets_mac_passwords(self):
+        self.assertEqual(self.reply_for(5, "com.apple.Terminal")[0], b"finger two")
+        self.assertEqual(self.reply_for(9, None)[0], b"mac login")
+
+    def test_frontmost_app_is_not_queried_without_app_passwords(self):
+        nonce = "0c" * 16
+        event_mac = helper.mac_hex(self.key, f"EV|{nonce}|1|1|42")
+        lookup = mock.Mock(return_value="com.1password.1password")
+        helper.handle_event(
+            f"EV {nonce} 1 1 42 {event_mac}", self.passwords, self.key,
+            {"seen_nonces": []}, persist_state=False, frontmost_app_lookup=lookup,
+        )
+        lookup.assert_not_called()
+
+    def test_forged_event_does_not_query_frontmost_app(self):
+        lookup = mock.Mock(return_value="com.1password.1password")
+        reply = helper.handle_event(
+            f"EV {'0d' * 16} 1 5 42 {'00' * 32}", self.passwords, self.key,
+            {"seen_nonces": []}, persist_state=False,
+            app_passwords=self.app_passwords, frontmost_app_lookup=lookup,
+        )
+        self.assertIsNone(reply)
+        lookup.assert_not_called()
+
+    def test_locked_screen_hides_frontmost_app(self):
+        with (
+            mock.patch.object(helper, "screen_locked", return_value=True),
+            mock.patch.object(helper, "frontmost_bundle_id") as bundle,
+        ):
+            self.assertIsNone(helper.frontmost_app())
+        bundle.assert_not_called()
+
+    def session_with(self, flags):
+        keys = {}
+        core_graphics = mock.Mock()
+        core_graphics.CGSessionCopyCurrentDictionary.return_value = 1
+        core_foundation = mock.Mock()
+
+        def create(_allocator, name, _encoding):
+            keys[len(keys) + 100] = name
+            return len(keys) + 99
+
+        core_foundation.CFStringCreateWithCString.side_effect = create
+        core_foundation.CFDictionaryGetValue.side_effect = (
+            lambda _session, key: 7 if keys[key] in flags else None
+        )
+        core_foundation.CFBooleanGetValue.side_effect = (
+            lambda _value: flags[next(reversed(keys.values()))]
+        )
+        return mock.patch.object(
+            helper, "_session_libraries", return_value=(core_graphics, core_foundation)
+        )
+
+    def test_off_console_session_counts_as_locked(self):
+        cases = [
+            ({}, False),
+            ({b"kCGSSessionOnConsoleKey": True}, False),
+            ({b"kCGSSessionOnConsoleKey": False}, True),
+            ({b"CGSSessionScreenIsLocked": True, b"kCGSSessionOnConsoleKey": True}, True),
+        ]
+        for flags, expected in cases:
+            with self.subTest(flags=flags), self.session_with(flags):
+                self.assertIs(helper.screen_locked(), expected)
+
+    def test_frontmost_bundle_id_parses_lsappinfo(self):
+        outputs = [
+            mock.Mock(stdout="ASN:0x0-0x81e01d8:\n"),
+            mock.Mock(stdout='[ NULL ] ASN:0x0-0x81e01d8: (in front)\n'
+                             '    bundleID="com.1password.1password"\n'),
+        ]
+        with mock.patch.object(helper.subprocess, "run", side_effect=outputs):
+            self.assertEqual(helper.frontmost_bundle_id(), "com.1password.1password")
+        with mock.patch.object(helper.subprocess, "run", return_value=mock.Mock(stdout="")):
+            self.assertIsNone(helper.frontmost_bundle_id())
+
+    def test_app_password_settings_ignore_invalid_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(helper, "STATE_DIR", Path(directory)):
+                helper.settings_path("TT-123456ABCDEF").write_text(json.dumps({
+                    "keyboard_layout": "us",
+                    "app_passwords": {
+                        "com.1password.1password": [3, 2, 2, 11, "x", True],
+                        "bad id/../x": [1],
+                        "com.example.empty": [],
+                    },
+                }))
+                self.assertEqual(
+                    helper.load_app_password_settings("TT-123456ABCDEF"),
+                    {"com.1password.1password": [2, 3]},
+                )
+                self.assertIn(
+                    "TT-123456ABCDEF:app:com.1password.1password:finger:3",
+                    helper.password_accounts("TT-123456ABCDEF"),
+                )

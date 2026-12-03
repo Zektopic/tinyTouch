@@ -8,6 +8,44 @@ description: Complete protocol-6 tinyTouch command reference for the current mac
 Run `tinytouch` in Terminal to open the interactive menu. For installed command
 help, run `tinytouch COMMAND --help`.
 
+## Shell completions
+
+`tinytouch completion bash|zsh|fish` prints a completion script. Completions cover
+commands, nested commands, options, known argument values, and setting names and
+values. File and serial-port paths use the shell's native file completion.
+Completing a command does not connect to the device or access saved credentials.
+In Bash, quote a filename when completing after a literal `=`. If Zsh cannot
+complete a quoted variable path, use an unquoted variable path or a literal path,
+quoting it when it contains spaces.
+
+For Bash, add this to `~/.bashrc` (or `~/.bash_profile` for macOS login shells):
+
+```bash
+eval "$(tinytouch completion bash)"
+```
+
+For Zsh, add this to `~/.zshrc`, after any existing `compinit` setup:
+
+```zsh
+autoload -Uz compinit
+compinit
+source <(tinytouch completion zsh)
+```
+
+For Fish, save the script in its completion directory:
+
+```fish
+mkdir -p ~/.config/fish/completions
+tinytouch completion fish > ~/.config/fish/completions/tinytouch.fish
+source ~/.config/fish/completions/tinytouch.fish
+```
+
+Use `$XDG_CONFIG_HOME/fish/completions` instead if you customized Fish's config
+location. Restart Bash or Zsh, or run the corresponding snippet in the current
+shell. `tinytouch` must be on `PATH`. For example, try `tinytouch led color idle p`
+followed by Tab. Completions read the installed CLI's command definitions, so
+new commands and choices become available after an update.
+
 ## Interactive menu
 
 ```sh
@@ -108,7 +146,7 @@ Changes mode after fingerprint approval. Reconnect the device when prompted.
 ## `password`
 
 ```text
-tinytouch password [--finger {1..10}] [--port PATH]
+tinytouch password [--finger {1..10}] [--app APP [--remove]] [--list] [--port PATH]
 ```
 
 Changes the password typed by HID on this Mac. Enter the new password twice in
@@ -126,6 +164,22 @@ require at most 160 typed keys. A dead-key sequence counts as two typed keys.
 Control characters are unsupported. A failed Keychain update keeps the previous
 password; unlock the login Keychain or run `tinytouch repair` before retrying.
 
+With `--app`, the password is typed only while that app is frontmost. `APP` is
+the app's name in `/Applications`, its `.app` path, or its bundle ID. Add
+`--finger` to use a different password per finger in the same app, for example
+two 1Password accounts:
+
+```sh
+tinytouch password --app 1Password --finger 2
+tinytouch password --app 1Password --finger 3
+```
+
+For each touch, the helper uses the first saved match: the app password for that
+finger, the app password for any finger, the finger password, then the default
+password. While the screen is locked, app passwords are never used, so the lock
+screen always receives your Mac password. `--app APP --remove` deletes an app
+password, and `--list` shows which passwords are saved without revealing them.
+
 ## `keyboard-layout`
 
 ```text
@@ -142,6 +196,11 @@ Use `us` to send US key positions directly. This can preserve an existing manual
 character mapping. To replace a manually mapped password with your actual
 password, select the intended macOS layout, run `tinytouch keyboard-layout auto`,
 then run `tinytouch password`.
+
+With either setting, if the active input source cannot type Latin letters, such
+as a Cyrillic, Greek, Arabic or Hebrew layout, the helper selects the
+ASCII-capable layout while typing, then restores the original source unless you
+changed it in the meantime.
 
 Changes apply to this device on this Mac. The command restarts the existing
 helper to reload its settings.

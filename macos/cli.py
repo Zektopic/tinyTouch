@@ -3,6 +3,15 @@
 
 from __future__ import annotations
 
+import sys
+
+if __name__ == "__main__" and sys.argv[1:2] == ["_helper"]:
+    # The login-session helper needs none of the CLI's network, update or menu modules.
+    from tinytouch_helper import main as helper_main  # type: ignore
+    sys.argv = [sys.argv[0], *sys.argv[2:]]
+    helper_main()
+    raise SystemExit(0)
+
 import argparse
 import base64
 from contextlib import contextmanager
@@ -20,7 +29,6 @@ import secrets
 import shutil
 import ssl
 import subprocess
-import sys
 import threading
 import textwrap
 import tty
@@ -30,6 +38,7 @@ import warnings
 from pathlib import Path
 from urllib.parse import urlparse
 
+import argcomplete
 import certifi
 
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -505,8 +514,8 @@ def keychain_set(service: str, account: str, value: str) -> None:
         ) from exc
 
 
-def keychain_delete(service: str, account: str) -> None:
-    _keychain().delete_password(service, account)
+def keychain_delete(service: str, account: str) -> bool:
+    return bool(_keychain().delete_password(service, account))
 
 
 def keychain_exists(service: str, account: str) -> bool:
@@ -546,6 +555,9 @@ def choose_mode(value: str | None) -> str:
 
 
 def detect_ports() -> list[str]:
+    ports = tinytouch_serial_ports()
+    if ports is not None:
+        return ports
     return sorted(str(path) for path in Path("/dev").glob("cu.*") if "usb" in path.name.lower() or "TT-" in path.name)
 
 
@@ -570,25 +582,66 @@ def choose_port(explicit: str | None) -> str:
         raise ToolError("Select one of the connected USB serial devices.") from exc
 
 
+def tinytouch_serial_ports() -> list[str] | None:
+    """Return CDC nodes that identify as tinyTouch, or None without USB metadata."""
+    try:
+        from tinytouch_ports import comports
+        candidates = comports()
+    except (ImportError, OSError):
+        return None
+    return sorted(
+        item.device
+        for item in candidates
+        if item.vid == 0x303A
+        and item.pid == 0x4001
+        and item.serial_number
+        and re.fullmatch(r"TT-[0-9A-Fa-f]{12}", item.serial_number)
+    )
+
+
 def current_port(port: str) -> str:
-    """Use the current macOS CDC node after the device re-enumerates."""
-    return port if Path(port).exists() else choose_port(None)
+    """Use the current macOS CDC node after the device re-enumerates.
+
+    While tinyTouch re-enumerates, an unrelated USB serial adapter can be the
+    only node present. Never switch to it silently; keep the original path so
+    the caller retries until tinyTouch returns.
+    """
+    if Path(port).exists():
+        return port
+    ports = tinytouch_serial_ports()
+    if ports is None:
+        return choose_port(None)
+    if len(ports) == 1:
+        return ports[0]
+    if not ports:
+        return port
+    return choose_port(None)
 
 
 def wait_for_reconnect(port: str, timeout: float = 120.0) -> str:
     """Wait for a physical disconnect followed by a USB serial reconnect."""
     deadline = time.monotonic() + timeout
     disconnected = False
+    stayed: set[str] = set()
     while time.monotonic() < deadline:
         ports = detect_ports()
         if not disconnected:
             if port not in ports:
                 disconnected = True
+                # Ports that stay connected (a monitor, a second reader) are not this device.
+                stayed = set(ports)
                 say("The device disconnected. Waiting for it to reconnect.")
         elif port in ports:
             return port
-        elif len(ports) == 1:
-            return ports[0]
+        else:
+            # Accept a newly appearing node only if it was not present during disconnect
+            # and (when USB metadata is available) identifies as tinyTouch.
+            new_ports = [candidate for candidate in ports if candidate not in stayed]
+            candidates = tinytouch_serial_ports()
+            if candidates is not None:
+                new_ports = [candidate for candidate in new_ports if candidate in candidates]
+            if len(new_ports) == 1:
+                return new_ports[0]
         time.sleep(0.1)
     raise ToolError("Timed out waiting for tinyTouch to disconnect and reconnect.")
 
@@ -1324,15 +1377,112 @@ def hid_settings_change():
         ) from exc
 
 
+def resolve_app(value: str) -> tuple[str, str]:
+    """Resolve an app name, .app path, or bundle ID to (bundle ID, display name)."""
+    from tinytouch_helper import BUNDLE_ID_PATTERN
+
+    if value.endswith(".app"):
+        candidates = [Path(value).expanduser()]
+    else:
+        candidates = [
+            root / f"{value}.app"
+            for root in (
+                Path("/Applications"), Path.home() / "Applications",
+                Path("/System/Applications"), Path("/Applications/Utilities"),
+            )
+        ]
+    for candidate in candidates:
+        try:
+            bundle_id = plistlib.loads(
+                (candidate / "Contents" / "Info.plist").read_bytes()
+            ).get("CFBundleIdentifier")
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            continue
+        if isinstance(bundle_id, str) and BUNDLE_ID_PATTERN.fullmatch(bundle_id):
+            return bundle_id, candidate.stem
+    if "." in value and BUNDLE_ID_PATTERN.fullmatch(value):
+        return value, value
+    raise ToolError(
+        f"Could not find the app {value!r}. Use its name in /Applications, "
+        "its .app path, or its bundle ID."
+    )
+
+
+def update_app_password_settings(account: str, bundle_id: str, finger: int, present: bool) -> None:
+    """Record which app passwords exist so the helper can load them at startup."""
+    from tinytouch_helper import settings_path
+
+    path = settings_path(account)
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, UnicodeError, json.JSONDecodeError):
+        settings = {}
+    if not isinstance(settings, dict):
+        settings = {}
+    app_passwords = settings.get("app_passwords")
+    if not isinstance(app_passwords, dict):
+        app_passwords = {}
+    fingers = {item for item in app_passwords.get(bundle_id, []) if isinstance(item, int)}
+    if present:
+        fingers.add(finger)
+    else:
+        fingers.discard(finger)
+    if fingers:
+        app_passwords[bundle_id] = sorted(fingers)
+    else:
+        app_passwords.pop(bundle_id, None)
+    settings["app_passwords"] = app_passwords
+    atomic_write_json(path, settings)
+
+
+def list_passwords(account: str) -> None:
+    from tinytouch_helper import finger_password_account, load_app_password_settings
+
+    keychain = _keychain()
+    say("HID passwords on this Mac:")
+    say("  default")
+    for finger in range(1, 11):
+        if keychain.has_password(PASSWORD_SERVICE, finger_password_account(account, finger)):
+            say(f"  finger {finger}")
+    for bundle_id, fingers in sorted(load_app_password_settings(account).items()):
+        for finger in fingers:
+            say(f"  {bundle_id}" + (f", finger {finger}" if finger else ""))
+
+
 def command_password(args: argparse.Namespace) -> None:
     """Change a host password without repeating enrollment or HID pairing."""
     require_macos()
     from tinytouch_helper import (
-        current_keyboard_output_map, finger_password_account, load_settings,
-        translate_password,
+        app_password_account, current_keyboard_output_map, finger_password_account,
+        load_settings, translate_password,
     )
 
+    if args.list and (args.app or args.finger or args.remove):
+        raise ToolError("Use --list by itself.")
+    if args.remove and not args.app:
+        raise ToolError("Use --remove with --app to delete an app password.")
     account = device_account(choose_port(args.port))
+    if args.list:
+        try:
+            list_passwords(account)
+        except _keychain().KeychainError as exc:
+            raise ToolError("Unlock the login Keychain, then retry.") from exc
+        return
+    app = resolve_app(args.app) if args.app else None
+    if app is not None and args.remove:
+        bundle_id, name = app
+        with hid_settings_change():
+            try:
+                removed = keychain_delete(
+                    PASSWORD_SERVICE, app_password_account(account, bundle_id, args.finger or 0)
+                )
+            except _keychain().KeychainError as exc:
+                raise ToolError("Could not delete the app password. Unlock the login Keychain, then retry.") from exc
+            update_app_password_settings(account, bundle_id, args.finger or 0, present=False)
+        scope = f" for finger {args.finger}" if args.finger else ""
+        say(f"Removed the {name} password{scope}." if removed
+            else f"No {name} password{scope} was saved.")
+        return
     keychain = _keychain()
     try:
         configured = all(keychain.has_password(service, account)
@@ -1351,6 +1501,15 @@ def command_password(args: argparse.Namespace) -> None:
             "This password cannot be typed with the selected keyboard layout. "
             "Select a compatible macOS layout and use at most 160 typed keys."
         ) from exc
+    if app is not None:
+        bundle_id, name = app
+        with hid_settings_change():
+            keychain_set(PASSWORD_SERVICE,
+                         app_password_account(account, bundle_id, args.finger or 0), value)
+            update_app_password_settings(account, bundle_id, args.finger or 0, present=True)
+        say(f"HID password saved for {name}" + (f", finger {args.finger}." if args.finger else "."))
+        say("It is typed only while that app is frontmost and the screen is unlocked.")
+        return
     target = finger_password_account(account, args.finger) if args.finger else account
     with hid_settings_change():
         keychain_set(PASSWORD_SERVICE, target, value)
@@ -3003,6 +3162,53 @@ def command_help(args: argparse.Namespace) -> None:
         parser().print_help()
 
 
+def command_completion(args: argparse.Namespace) -> None:
+    print(argcomplete.shellcode(["tinytouch"], shell=args.shell), end="")
+    if args.shell == "bash":
+        # Let Readline handle paths; argcomplete 3.7.2 mishandles mixed quoting.
+        print(r'''_tinytouch() {
+    local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]}" option
+    if [[ "$cur" == --*=* ]]; then
+        option="${cur%%=*}"
+    elif [[ "$prev" == = ]]; then
+        option="${COMP_WORDS[COMP_CWORD-2]}"
+    else
+        option="$prev"
+    fi
+    case "$option" in
+        --file|--port) COMPREPLY=(); return ;;
+    esac
+    _python_argcomplete "$@"
+    if [[ "$cur" == --*=* || "$prev" == = ]] &&
+       [[ "$COMP_WORDBREAKS" == *=* || "$cur" == --*=[\"\']* ]]; then
+        COMPREPLY=("${COMPREPLY[@]#"$option="}")
+    fi
+}
+complete -o default -o bashdefault -F _tinytouch tinytouch
+''', end="")
+    elif args.shell == "zsh":
+        print('''_tinytouch() {
+    _python_argcomplete "$@" && return
+    case "${words[CURRENT]}" in
+        --file=*|--port=*) _files -P "${words[CURRENT]%%=*}=" ;;
+        *) _files ;;
+    esac
+}
+compdef _tinytouch tinytouch
+''', end="")
+    elif args.shell == "fish":
+        # Force native paths only while filling a file or serial-port argument.
+        print('''complete -c tinytouch -F -n 'string match -qr -- "^--(file|port)=" (commandline -ct); or contains -- (commandline -opc)[-1] --file --port'
+''', end="")
+
+
+def complete_setting_value(parsed_args, **kwargs):
+    try:
+        return tuple(SETTINGS[setting_name(parsed_args.name or "")].choices or ())
+    except ToolError:
+        return ()
+
+
 def prepare_piv_discovery(port: str, *, refresh: bool = False) -> bool | None:
     """Expose for pairing; return whether USB resets, or None for legacy mode."""
     with foreground_session(port):
@@ -3058,6 +3264,12 @@ def parser() -> argparse.ArgumentParser:
     password = sub.add_parser("password", help="Change the password typed on this Mac.")
     password.add_argument("--finger", type=int, choices=range(1, 11),
                           help="Set one password for all four views of this finger.")
+    password.add_argument("--app", metavar="APP",
+                          help="Type this password only while APP is frontmost (name, .app path, or bundle ID).")
+    password.add_argument("--remove", action="store_true",
+                          help="Delete the --app password instead of setting it.")
+    password.add_argument("--list", action="store_true",
+                          help="List saved passwords by finger and app, without showing them.")
     password.add_argument("--port", default=argparse.SUPPRESS,
                           help="Use this USB serial path instead of the global --port value.")
     password.set_defaults(func=command_password)
@@ -3110,8 +3322,8 @@ def parser() -> argparse.ArgumentParser:
                             formatter_class=argparse.RawDescriptionHelpFormatter,
                             description="With no arguments, show the current settings. Use 'list' to list settings without connecting a device. Use NAME to read a setting. Use NAME VALUE to change it.",
                             epilog=config_help + "\n\nExamples:\n  tinytouch config --json\n  tinytouch config led_idle_color purple\n  tinytouch config submit_enter off\n  tinytouch config piv_auto_type off\n  tinytouch config typing_delay_ms 7")
-    config.add_argument("name", nargs="?", help="Select a setting name, 'show', or 'list'.")
-    config.add_argument("value", nargs="?", help="Set a new value. Omit the value to read the current setting.")
+    config.add_argument("name", nargs="?", help="Select a setting name, 'show', or 'list'.").completer = argcomplete.ChoicesCompleter(["show", "list", *SETTINGS])
+    config.add_argument("value", nargs="?", help="Set a new value. Omit the value to read the current setting.").completer = complete_setting_value
     config.add_argument("--json", action="store_true", help="Show current values as JSON.")
     config.add_argument("--port", default=argparse.SUPPRESS, help="Use this USB serial path instead of the global --port value.")
     config.set_defaults(func=command_config)
@@ -3208,8 +3420,11 @@ def parser() -> argparse.ArgumentParser:
     ports.add_argument("--json", action="store_true", help="Show USB serial paths as JSON.")
     ports.set_defaults(func=command_ports)
     help_cmd = sub.add_parser("help", help="Show general or command help.")
-    help_cmd.add_argument("topic", nargs="?", help="Select a command to explain.")
+    help_cmd.add_argument("topic", nargs="?", help="Select a command to explain.").completer = lambda **_: [name for name in sub.choices if not name.startswith("_")]
     help_cmd.set_defaults(func=command_help)
+    completion = sub.add_parser("completion", help="Print a shell completion script.")
+    completion.add_argument("shell", choices=("bash", "zsh", "fish"))
+    completion.set_defaults(func=command_completion)
     examples = {
         "menu": ("Choose an action with the arrow keys and Enter. The CLI exits after the action finishes.", "tinytouch\ntinytouch menu --port /dev/cu.usbmodem101"),
         "setup": ("Configure this Mac. Enroll a fingerprint if the sensor is empty. Keep any existing fingerprint enrollment.", "tinytouch setup\ntinytouch setup --mode hid\ntinytouch setup --mode piv --no-pair"),
@@ -3250,14 +3465,11 @@ def main() -> int:
             say(f"network error: {exc}")
             return 1
         return 0
-    if len(sys.argv) > 1 and sys.argv[1] == "_helper":
-        from tinytouch_helper import main as helper_main  # type: ignore
-        sys.argv = [str(HELPER), *sys.argv[2:]]
-        helper_main()
-        return 0
-    args = parser().parse_args()
+    argument_parser = parser()
+    argcomplete.autocomplete(argument_parser, exclude=("_upgrade-helper",))
+    args = argument_parser.parse_args()
     VERBOSE = args.verbose
-    if args.command != "help" and (args.command or (sys.stdin.isatty() and sys.stdout.isatty())):
+    if args.command not in {"help", "completion"} and (args.command or (sys.stdin.isatty() and sys.stdout.isatty())):
         show_startup_mark(args.command or "menu")
     try:
         args.func(args)
